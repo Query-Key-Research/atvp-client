@@ -5,6 +5,14 @@
  */
 
 import { AtvpError } from './HttpTransport.js';
+import { parseQkeyDocument } from './qkeyWire.js';
+import { createHash, createPrivateKey, sign as signPayload } from 'node:crypto';
+
+function privateKeyObject(value) {
+  if (value && typeof value === 'object' && value.type === 'private') return value;
+  if (Buffer.isBuffer(value)) return createPrivateKey({ key: value, format: 'der', type: 'pkcs8' });
+  return createPrivateKey(value);
+}
 
 /**
  * Handles ATVP agent registration: fetching a PoW challenge,
@@ -20,35 +28,51 @@ export class AgentRegistration {
 
   /**
    * Fetch a PoW challenge from the Cases API.
-   * @returns {Promise<Object>} challenge — { challenge_id, nonce, difficulty, prefix }
+   * @returns {Promise<Object>} challenge — { challenge, difficulty, expires_at }
    */
   async fetchChallenge() {
     return this.transport.get('/api/v1/registration/challenge');
   }
 
   /**
-   * Solve a simple PoW challenge: find a suffix such that
-   * SHA-256(prefix + suffix) starts with `difficulty` zero bits.
+   * Solve the Cases PoW challenge over challenge bytes, public-key bytes, and
+   * the UTF-8 nonce, matching the server registration contract.
    * @param {Object} challenge
-   * @param {string} challenge.prefix
+   * @param {string} challenge.challenge
+   * @param {string} challenge.publicKey
    * @param {number} challenge.difficulty  — number of leading zero hex chars
-   * @returns {Promise<Object>} { suffix, hash }
+   * @returns {Promise<Object>} { nonce, hash }
    */
-  async solveChallenge({ prefix, difficulty }) {
-    const targetZeros = '0'.repeat(difficulty);
-    const encoder = new TextEncoder();
+  async solveChallenge({ challenge, publicKey, difficulty }) {
+    if (!challenge || !publicKey) {
+      throw new AtvpError('challenge and publicKey are required', { step: 'pow' });
+    }
+    const targetBits = Number(difficulty);
+    if (!Number.isInteger(targetBits) || targetBits < 4 || targetBits > 30) {
+      throw new AtvpError('PoW difficulty must be an integer from 4 to 30', { step: 'pow' });
+    }
     let suffix = 0;
 
     // eslint-disable-next-line no-constant-condition
     while (true) {
-      const candidate = suffix.toString(16).padStart(8, '0');
-      const data = encoder.encode(prefix + candidate);
-      const hashBuffer = await crypto.subtle.digest('SHA-256', data);
-      const hashArray = Array.from(new Uint8Array(hashBuffer));
-      const hashHex = hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
-
-      if (hashHex.startsWith(targetZeros)) {
-        return { suffix: candidate, hash: hashHex };
+      // Cases validates nonce as a decimal integer string.
+      const candidate = suffix.toString(10);
+      const hash = createHash('sha256')
+        .update(Buffer.from(challenge, 'hex'))
+        .update(Buffer.from(publicKey, 'hex'))
+        .update(Buffer.from(candidate, 'utf8'))
+        .digest();
+      const fullBytes = Math.floor(targetBits / 8);
+      const remainingBits = targetBits % 8;
+      let valid = true;
+      for (let i = 0; i < fullBytes; i += 1) {
+        if (hash[i] !== 0) { valid = false; break; }
+      }
+      if (valid && remainingBits) {
+        valid = (hash[fullBytes] & (0xff << (8 - remainingBits))) === 0;
+      }
+      if (valid) {
+        return { nonce: candidate, hash: hash.toString('hex') };
       }
       suffix += 1;
 
@@ -63,27 +87,38 @@ export class AgentRegistration {
    * Complete agent registration.
    * @param {Object} opts
    * @param {string} opts.publicKey     — agent's public key (hex)
-   * @param {string} opts.signature     — signed challenge response (hex)
+   * @param {string|Buffer|object} [opts.privateKey] — PKCS#8 private key material
+   * @param {string} [opts.signature]  — precomputed signed proof (hex)
+   * @param {string} [opts.label]       — agent label
    * @param {string} [opts.environment] — e.g. 'production', 'staging'
    * @param {string} [opts.domain]      — e.g. 'forge', 'sentry'
    * @returns {Promise<Object>} registered agent — { agent_id, api_key, ... }
    */
-  async register({ publicKey, signature, environment = 'production', domain = 'generic' }) {
+  async register({ publicKey, privateKey, signature, label = null, environment = 'production', domain = 'generic' }) {
     if (!publicKey) throw new AtvpError('publicKey is required', { step: 'signature' });
-    if (!signature) throw new AtvpError('signature is required', { step: 'signature' });
 
     const challenge = await this.fetchChallenge();
-    const solution = await this.solveChallenge(challenge);
+    const solution = await this.solveChallenge({
+      challenge: challenge.challenge,
+      publicKey,
+      difficulty: challenge.difficulty,
+    });
+    const proof = Buffer.concat([
+      Buffer.from(challenge.challenge, 'hex'),
+      Buffer.from(publicKey, 'hex'),
+      Buffer.from(solution.nonce, 'utf8'),
+    ]);
+    const signed = signature || (privateKey
+      ? signPayload(null, proof, privateKeyObject(privateKey)).toString('hex')
+      : null);
 
     const payload = {
-      challenge_id: challenge.challenge_id,
-      nonce: challenge.nonce,
-      difficulty: challenge.difficulty,
-      prefix: challenge.prefix,
-      suffix: solution.suffix,
+      challenge: challenge.challenge,
+      nonce: solution.nonce,
       hash: solution.hash,
       public_key: publicKey,
-      signature,
+      signature: signed,
+      label,
       environment,
       domain,
     };
@@ -100,12 +135,13 @@ export class AgentRegistration {
   static async bootstrap(baseUrl) {
     const res = await fetch(`${baseUrl.replace(/\/$/, '')}/api/v1/bootstrap/start`, {
       method: 'POST',
-      headers: { Accept: 'application/json' },
+      headers: { Accept: 'application/qkey' },
     });
+    const text = await res.text();
+    const parsed = await parseQkeyDocument(text);
     if (!res.ok) {
-      const text = await res.text();
-      throw new AtvpError(`Bootstrap failed: HTTP ${res.status}`, { status: res.status, body: text });
+      throw new AtvpError(parsed.message || `Bootstrap failed: HTTP ${res.status}`, { status: res.status, body: parsed });
     }
-    return res.json();
+    return parsed;
   }
 }

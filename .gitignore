@@ -9,3 +9,5 @@ coverage/
 *.swp
 *.swo
 *~
+# npm pack output (shipped through the consumers that vendor it)
+*.tgz
