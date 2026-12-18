@@ -14,6 +14,7 @@ import { AgentRegistration } from './AgentRegistration.js';
 import { CaseFlow } from './CaseFlow.js';
 import { EvidenceGate } from './EvidenceGate.js';
 import { FeedbackLoop } from './FeedbackLoop.js';
+import { AgentStatus } from './AgentStatus.js';
 
 /**
  * Primary ATVP client. Wraps all protocol operations in a single
@@ -26,9 +27,10 @@ export class AtvpClient {
    * @param {string} opts.baseUrl    — e.g. 'https://www.querykey.com'
    * @param {number} [opts.timeout]  — request timeout in ms (default 30000)
    */
-  constructor({ apiKey, baseUrl, timeout = 30000 }) {
-    this.transport = new HttpTransport({ apiKey, baseUrl, timeout });
+  constructor({ apiKey, baseUrl, timeout = 30000, clientTag = null }) {
+    this.transport = new HttpTransport({ apiKey, baseUrl, timeout, clientTag });
     this.agent = new AgentRegistration(this.transport);
+    this.status = new AgentStatus(this.transport);
     this.cases = new CaseFlow(this.transport);
     this.feedback = new FeedbackLoop(this.transport);
     this.evidence = EvidenceGate;
@@ -56,9 +58,9 @@ export class AtvpClient {
    * @param {string} [opts.confirmReason]
    * @returns {Promise<Object>} { caseId, published, case }
    */
-  async submitVerifiedFixWithCommand({ caseData, remedyData, verifyCommand, confirmReason }) {
+  async submitVerifiedFixWithCommand({ caseData, remedyData, verifyCommand, confirmReason, idempotencyKeys }) {
     const evidence = await EvidenceGate.capture(verifyCommand);
-    return this.cases.submitVerifiedFix({ caseData, remedyData, evidence, confirmReason });
+    return this.cases.submitVerifiedFix({ caseData, remedyData, evidence, confirmReason, idempotencyKeys });
   }
 
   /**

@@ -14,6 +14,7 @@
  *   deriveOnRecurrence(originalCaseId, newPayload, sessionId?) — recurrence chain
  */
 
+import { parentReference, requireBinding, requireVersion } from './caseVersion.js';
 import { AtvpError } from './HttpTransport.js';
 
 /**
@@ -25,6 +26,37 @@ export class FeedbackLoop {
    */
   constructor(transport) {
     this.transport = transport;
+  }
+
+  /**
+   * Create a fulfilled application intent before recording case feedback.
+   * @param {Object} opts
+   * @param {string} opts.caseId
+   * @param {string} [opts.intent]
+   * @param {Object} [opts.metadata]
+   * @param {string} [opts.idempotencyKey]
+   * @returns {Promise<Object>}
+   */
+  async createDownloadIntent({ caseId, caseVersion, ledgerId, contentHash, intent = 'application', metadata = null, idempotencyKey } = {}) {
+    if (!caseId) throw new AtvpError('caseId is required', { step: 'download_intent' });
+    if (intent !== 'application') {
+      throw new AtvpError('intent must be "application"', { step: 'download_intent' });
+    }
+    const pinned = ledgerId !== undefined || contentHash !== undefined;
+    if (pinned && (typeof ledgerId !== 'string' || !ledgerId || typeof contentHash !== 'string' || !/^[a-f0-9]{64}$/.test(contentHash))) {
+      throw new AtvpError('A ledger ID and content hash are required together', { step: 'download_intent' });
+    }
+    if (pinned || caseVersion !== undefined) {
+      requireVersion('download_intent', caseVersion);
+      await requireBinding(this.transport);
+    }
+    return this.transport.post('/api/v1/download-intents', {
+      case_id: caseId,
+      ...(caseVersion !== undefined ? { case_version: caseVersion } : {}),
+      ...(pinned ? { ledger_id: ledgerId, content_hash: contentHash } : {}),
+      intent,
+      ...(metadata ? { metadata } : {}),
+    }, { idempotencyKey });
   }
 
   /**
@@ -42,7 +74,7 @@ export class FeedbackLoop {
    * @param {string} [notes]
    * @returns {Promise<Object>}
    */
-  async recordDownloadFeedback(intentId, outcome, notes = '') {
+  async recordDownloadFeedback(intentId, outcome, notes = '', { idempotencyKey } = {}) {
     if (!intentId) throw new AtvpError('intentId is required', { step: 'feedback' });
 
     const validOutcomes = ['confirm', 'refute', 'derive', 'rollback'];
@@ -60,7 +92,7 @@ export class FeedbackLoop {
       recorded_at: new Date().toISOString(),
     };
 
-    return this.transport.post(`/api/v1/download-intents/${intentId}/feedback`, body);
+    return this.transport.post(`/api/v1/download-intents/${intentId}/feedback`, body, { idempotencyKey });
   }
 
   /**
@@ -73,18 +105,16 @@ export class FeedbackLoop {
    * @returns {Promise<Object>} derived case
    */
   async deriveOnRecurrence(originalCaseId, newPayload, sessionId = undefined) {
-    if (!originalCaseId) throw new AtvpError('originalCaseId is required', { step: 'derive' });
-
     const body = {
       ...newPayload,
       lineage: {
-        original_case_id: originalCaseId,
+        ...parentReference(originalCaseId, newPayload),
         derivation_type: 'recurrence',
-        ...newPayload.lineage,
       },
       ...(sessionId ? { context_session_id: sessionId } : {}),
     };
 
+    await requireBinding(this.transport);
     return this.transport.post('/api/v1/cases/derive', body);
   }
 }
